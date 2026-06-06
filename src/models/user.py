@@ -80,8 +80,8 @@ class Speaker(db.Model):
     last_used = db.Column(db.DateTime, default=datetime.utcnow)
     use_count = db.Column(db.Integer, default=1)
 
-    # Voice embedding fields (256 dimensions from WhisperX)
-    average_embedding = db.Column(db.LargeBinary, nullable=True)  # Binary numpy array (256 × 4 bytes = 1024 bytes)
+    # Voice embedding fields (512 dimensions from speechbrain ECAPA x-vector)
+    average_embedding = db.Column(db.LargeBinary, nullable=True)  # Binary numpy array (512 × 4 bytes = 2048 bytes)
     embeddings_history = db.Column(db.JSON, nullable=True)  # List of metadata: [{recording_id, timestamp, similarity}, ...]
     embedding_count = db.Column(db.Integer, default=0)  # Number of embeddings collected
     confidence_score = db.Column(db.Float, nullable=True)  # 0-1 score based on embedding consistency

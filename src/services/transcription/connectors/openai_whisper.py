@@ -34,6 +34,7 @@ class OpenAIWhisperConnector(BaseTranscriptionConnector):
         TranscriptionCapability.LANGUAGE_DETECTION,
         TranscriptionCapability.HOTWORDS,
         TranscriptionCapability.INITIAL_PROMPT,
+        TranscriptionCapability.SPEAKER_EMBEDDINGS,
     }
     PROVIDER_NAME = "openai_whisper"
 
@@ -215,7 +216,7 @@ class OpenAIWhisperConnector(BaseTranscriptionConnector):
         if raw_segments:
             logger.info(f"Number of segments in response: {len(raw_segments)}")
             if raw_segments and isinstance(raw_segments[0], dict):
-                logger.info(f"First segment sample: {list(raw_segments[0].keys())}")
+                logger.info(f"First segment sample keys: {list(raw_segments[0].keys())}")
 
             for seg in raw_segments:
                 if not isinstance(seg, dict):
@@ -241,10 +242,13 @@ class OpenAIWhisperConnector(BaseTranscriptionConnector):
 
         speakers_list = sorted(list(speakers)) if speakers else None
 
+        speaker_embeddings = response.get('speaker_embeddings')
+
         return TranscriptionResponse(
             text=text,
             segments=segments if segments else None,
             speakers=speakers_list,
+            speaker_embeddings=speaker_embeddings,
             language=response.get('language'),
             duration=response.get('duration'),
             provider=self.PROVIDER_NAME,

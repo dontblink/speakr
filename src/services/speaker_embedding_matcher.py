@@ -9,7 +9,7 @@ It provides functions to:
 - Update speaker profiles with new embeddings
 - Calculate confidence scores for speaker profiles
 
-Uses 256-dimensional embeddings from WhisperX diarization.
+Uses 512-dimensional embeddings from speechbrain ECAPA x-vector.
 """
 
 import json

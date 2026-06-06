@@ -11,6 +11,7 @@ These functions handle asynchronous processing tasks:
 import os
 import re
 import json
+import logging
 import time
 import mimetypes
 import tempfile
@@ -1167,13 +1168,14 @@ def merge_diarized_chunks(chunk_results):
         chunk_results: List of chunk results with 'transcription', 'segments', 'start_time'
 
     Returns:
-        Tuple of (merged_text, merged_segments, all_speakers)
+        Tuple of (merged_text, merged_segments, all_speakers, chunk_remaps)
+        chunk_remaps: list of dicts mapping original chunk speaker -> remapped global speaker
     """
     from src.services.transcription import TranscriptionSegment
     import re
 
     if not chunk_results:
-        return "", [], []
+        return "", [], [], []
 
     # Sort chunks by start time to ensure correct order
     sorted_chunks = sorted(chunk_results, key=lambda x: x.get('start_time', 0))
@@ -1181,7 +1183,24 @@ def merge_diarized_chunks(chunk_results):
     merged_parts = []
     merged_segments = []
     all_speakers = set()
-    next_speaker_number = 0  # Track the next available speaker number
+    chunk_remaps = []  # Per-chunk mapping: original label -> remapped global label
+
+    # Find maximum speaker number across ALL chunks to avoid collisions
+    # when chunk 0 has no parsable speaker labels (e.g., all None)
+    max_speaker_num = -1
+    for chunk in sorted_chunks:
+        chunk_segments = chunk.get('segments') or []
+        for seg in chunk_segments:
+            if hasattr(seg, 'speaker'):
+                speaker = seg.speaker
+            else:
+                speaker = seg.get('speaker', 'Unknown')
+            if speaker:
+                match = re.search(r'(\d+)$', speaker)
+                if match:
+                    num = int(match.group(1))
+                    max_speaker_num = max(max_speaker_num, num)
+    next_speaker_number = max_speaker_num + 1
 
     for chunk_idx, chunk in enumerate(sorted_chunks):
         chunk_segments = chunk.get('segments') or []
@@ -1220,6 +1239,8 @@ def merge_diarized_chunks(chunk_results):
                     new_speaker = f"SPEAKER_{next_speaker_number:02d}"
                     speaker_remap[original_speaker] = new_speaker
                     next_speaker_number += 1
+
+        chunk_remaps.append(speaker_remap)
 
         # Update transcription text with remapped speakers
         chunk_text = chunk.get('transcription', '').strip()
@@ -1264,7 +1285,8 @@ def merge_diarized_chunks(chunk_results):
 
             # Remap speaker label
             remapped_speaker = speaker_remap.get(speaker, speaker)
-            all_speakers.add(remapped_speaker)
+            if remapped_speaker:
+                all_speakers.add(remapped_speaker)
 
             # Adjust timestamps by chunk offset
             adjusted_start = (start_time or 0) + chunk_start_offset
@@ -1278,7 +1300,147 @@ def merge_diarized_chunks(chunk_results):
             ))
 
     merged_text = '\n'.join(merged_parts)
-    return merged_text, merged_segments, sorted(list(all_speakers))
+    return merged_text, merged_segments, sorted(list(all_speakers)), chunk_remaps
+
+
+def deduplicate_speakers(segments, keep_min_speakers=1):
+    """
+    Merge low-duration speakers into temporally nearest high-duration speaker.
+
+    Uses gap analysis: sorts speakers by total speaking time, finds the largest
+    relative gap between consecutive speakers (where the smaller is <10% of the
+    top speaker's duration), and merges all speakers below that gap into their
+    nearest high-duration neighbor.
+
+    Args:
+        segments: List of TranscriptionSegment objects
+        keep_min_speakers: Minimum number of speakers to always retain
+
+    Returns:
+        (merged_segments, speaker_remap)
+        speaker_remap: dict of old_label -> new_label for merged speakers
+    """
+    from src.services.transcription import TranscriptionSegment
+    from collections import Counter
+
+    # 1. Total duration per speaker
+    speaker_duration = Counter()
+    for seg in segments:
+        dur = (seg.end_time or 0) - (seg.start_time or 0)
+        speaker_duration[seg.speaker] += dur
+
+    if len(speaker_duration) <= keep_min_speakers:
+        return segments, {}
+
+    # 2. Sort by duration descending
+    sorted_speakers = [s for s, _ in speaker_duration.most_common()]
+    durations = [speaker_duration[s] for s in sorted_speakers]
+    total_duration = sum(durations)
+    top_duration = durations[0]
+    if top_duration == 0:
+        return segments, {}
+
+    # 3. Find split: largest relative gap where the smaller speaker
+    #    accounts for <10% of the top speaker's duration
+    split_idx = len(sorted_speakers)
+    for i in range(len(durations) - 1):
+        if durations[i] == 0:
+            continue
+        gap = durations[i + 1] / durations[i]
+        pct_of_top = durations[i + 1] / top_duration
+        if gap < 0.3 and pct_of_top < 0.10 and (i + 2) >= keep_min_speakers:
+            split_idx = i + 1
+            break
+
+    major = set(sorted_speakers[:split_idx])
+    minor = set(sorted_speakers[split_idx:])
+
+    if not minor:
+        return segments, {}
+
+    # 4. Pre-compute time ranges per major speaker for efficient overlap calc
+    major_ranges = {}
+    for m in major:
+        ranges = []
+        for seg in segments:
+            if seg.speaker == m:
+                ranges.append((seg.start_time or 0, seg.end_time or 0))
+        major_ranges[m] = ranges
+
+    # 5. For each minor speaker, find the major speaker with most time overlap
+    remap = {}
+    for s in minor:
+        # Collect this minor speaker's segment time midpoints
+        minor_midpoints = []
+        for seg in segments:
+            if seg.speaker == s:
+                mid = ((seg.start_time or 0) + (seg.end_time or 0)) / 2
+                minor_midpoints.append(mid)
+
+        if not minor_midpoints:
+            remap[s] = sorted_speakers[0]
+            continue
+
+        best_major = None
+        best_overlap = 0
+
+        for m in major:
+            overlap = 0
+            for seg in segments:
+                if seg.speaker != s:
+                    continue
+                s_start = seg.start_time or 0
+                s_end = seg.end_time or 0
+                for m_start, m_end in major_ranges[m]:
+                    o = max(0, min(s_end, m_end) - max(s_start, m_start))
+                    overlap += o
+
+            if overlap > best_overlap:
+                best_overlap = overlap
+                best_major = m
+
+        if best_major is None:
+            # Fallback: nearest major speaker by midpoint distance
+            best_dist = float('inf')
+            for m in major:
+                m_midpoints = []
+                for seg in segments:
+                    if seg.speaker == m:
+                        m_midpoints.append(
+                            ((seg.start_time or 0) + (seg.end_time or 0)) / 2
+                        )
+                if m_midpoints:
+                    dist = min(abs(mm - sm) for sm in minor_midpoints for mm in m_midpoints)
+                    if dist < best_dist:
+                        best_dist = dist
+                        best_major = m
+
+            if best_major is None:
+                best_major = sorted_speakers[0]
+
+        remap[s] = best_major
+
+    # 6. Apply remapping
+    new_segments = []
+    for seg in segments:
+        new_speaker = remap.get(seg.speaker, seg.speaker)
+        new_segments.append(TranscriptionSegment(
+            text=seg.text,
+            speaker=new_speaker,
+            start_time=seg.start_time,
+            end_time=seg.end_time
+        ))
+
+    # Rebuild all_speakers list from deduplicated segments
+    final_speakers = list(dict.fromkeys(s.speaker for s in new_segments))
+
+    logger = logging.getLogger(__name__)
+    logger.info(
+        f"Speaker deduplication: {len(major)} kept, {len(minor)} merged "
+        f"({len(sorted_speakers)} -> {len(final_speakers)} total speakers)"
+    )
+
+    return new_segments, remap
 
 
 def transcribe_chunks_with_connector(connector, filepath, filename, mime_type, language, diarize=False, hotwords=None, initial_prompt=None, transcription_model=None):
@@ -1418,6 +1580,12 @@ def transcribe_chunks_with_connector(connector, filepath, filename, mime_type, l
                             'segments': response.segments if use_diarization else None,
                             'speakers': response.speakers if use_diarization else None
                         }
+                        if response.speaker_embeddings:
+                            chunk_result['speaker_embeddings'] = response.speaker_embeddings
+                            current_app.logger.info(
+                                f"Collected speaker embeddings from chunk {i}: "
+                                f"{list(response.speaker_embeddings.keys())}"
+                            )
                         chunk_results.append(chunk_result)
                         current_app.logger.info(f"Chunk {i+1} transcribed successfully: {len(response.text)} characters")
                         success = True
@@ -1450,7 +1618,7 @@ def transcribe_chunks_with_connector(connector, filepath, filename, mime_type, l
 
             if use_diarization:
                 # For diarized chunks, merge text AND segments with adjusted timestamps
-                merged_text, merged_segments, all_speakers = merge_diarized_chunks(chunk_results)
+                merged_text, merged_segments, all_speakers, chunk_remaps = merge_diarized_chunks(chunk_results)
 
                 if not merged_text.strip():
                     raise ChunkProcessingError("Merged transcription is empty")
@@ -1458,14 +1626,65 @@ def transcribe_chunks_with_connector(connector, filepath, filename, mime_type, l
                 # Log statistics
                 chunking_service.log_processing_statistics(chunk_results)
 
-                current_app.logger.info(f"Merged diarization: {len(merged_segments)} segments, {len(all_speakers)} speakers: {all_speakers}")
+                current_app.logger.info(
+                    f"Merged diarization: {len(merged_segments)} segments, "
+                    f"{len(all_speakers)} speakers before dedup: {all_speakers}"
+                )
+
+                # --- Deduplicate over-clustered speakers ---
+                deduped_segments, dedup_remap = deduplicate_speakers(merged_segments)
+
+                # Rebuild all_speakers from deduplicated segments
+                all_speakers = list(dict.fromkeys(s.speaker for s in deduped_segments))
+                current_app.logger.info(
+                    f"After deduplication: {len(all_speakers)} speakers: {all_speakers}"
+                )
+
+                # --- Merge speaker embeddings from ALL chunks ---
+                # Map each chunk's embeddings through the remap chain, averaging any duplicates.
+                # NO similarity-based merging: let voice profile matching handle identity.
+                import copy
+                merged_embeddings = None
+                emb_accum = {}
+
+                for chunk_idx, chunk in enumerate(chunk_results):
+                    chunk_emb = chunk.get('speaker_embeddings')
+                    if not chunk_emb:
+                        continue
+                    chunk_remap = chunk_remaps[chunk_idx] if chunk_idx < len(chunk_remaps) else {}
+                    for orig_label, emb_vector in chunk_emb.items():
+                        global_label = chunk_remap.get(orig_label, orig_label)
+                        final_label = dedup_remap.get(global_label, global_label)
+                        if final_label not in all_speakers:
+                            final_label = all_speakers[0] if all_speakers else final_label
+                        if final_label not in emb_accum:
+                            emb_accum[final_label] = []
+                        emb_accum[final_label].append(emb_vector)
+
+                if emb_accum:
+                    import numpy as np
+                    merged_embeddings = {}
+                    for label, vecs in emb_accum.items():
+                        merged_embeddings[label] = np.mean(vecs, axis=0).tolist()
+                    current_app.logger.info(
+                        f"Collected {len(merged_embeddings)} speaker embeddings: {list(merged_embeddings.keys())}"
+                    )
+                else:
+                    # Fallback: first chunk's embeddings only
+                    if chunk_results and chunk_results[0].get('speaker_embeddings'):
+                        merged_embeddings = chunk_results[0]['speaker_embeddings']
+                        current_app.logger.info(
+                            f"No chunk embeddings to merge, using first chunk embeddings: "
+                            f"{list(merged_embeddings.keys())}"
+                        )
 
                 # Return a TranscriptionResponse so segments are preserved
                 from src.services.transcription import TranscriptionResponse
                 return TranscriptionResponse(
                     text=merged_text,
-                    segments=merged_segments,
+                    segments=deduped_segments,
                     speakers=all_speakers,
+                    speaker_embeddings=merged_embeddings,
                     provider=connector.PROVIDER_NAME,
                     model=getattr(connector, 'model', 'unknown')
                 )
@@ -1731,6 +1950,10 @@ def transcribe_with_connector(app_context, recording_id, filepath, original_file
                             # Diarized response - store with segments for click-to-seek and speaker identification
                             recording.transcription = chunk_result.to_storage_format()
                             current_app.logger.info(f"Chunked diarized transcription completed: {len(chunk_result.text)} characters, {len(chunk_result.segments)} segments")
+                            # Store speaker embeddings if available
+                            if chunk_result.speaker_embeddings:
+                                recording.speaker_embeddings = chunk_result.speaker_embeddings
+                                current_app.logger.info(f"Stored speaker embeddings from chunked transcription for speakers: {list(chunk_result.speaker_embeddings.keys())}")
                         else:
                             # Plain text response
                             transcription_text = chunk_result.text if hasattr(chunk_result, 'text') else chunk_result

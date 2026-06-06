@@ -299,7 +299,7 @@ def get_speaker_suggestions(recording_id):
         # Find matches for each speaker
         suggestions = {}
         for speaker_label, embedding in embeddings_data.items():
-            if embedding and len(embedding) == 256:  # Validate embedding dimension
+            if embedding and len(embedding) == 512:  # Validate embedding dimension
                 matches = find_matching_speakers(embedding, current_user.id, threshold)
                 suggestions[speaker_label] = matches
             else:

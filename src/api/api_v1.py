@@ -2033,7 +2033,7 @@ def assign_speakers(recording_id):
                         speaker_label_to_name[speaker_label] = name
 
                 for speaker_label, embedding in embeddings_data.items():
-                    if speaker_label in speaker_label_to_name and embedding and len(embedding) == 256:
+                    if speaker_label in speaker_label_to_name and embedding and len(embedding) == 512:
                         speaker_name = speaker_label_to_name[speaker_label]
                         speaker_obj = Speaker.query.filter_by(
                             user_id=current_user.id,
