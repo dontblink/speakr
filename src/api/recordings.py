@@ -823,7 +823,7 @@ def update_speakers(recording_id):
 
                 # Update embeddings for each identified speaker
                 for speaker_label, embedding in embeddings_data.items():
-                    if speaker_label in speaker_label_to_name and embedding and len(embedding) == 256:
+                    if speaker_label in speaker_label_to_name and embedding and len(embedding) == 512:
                         speaker_name = speaker_label_to_name[speaker_label]
 
                         # Find or create the speaker

@@ -9,7 +9,7 @@ It provides functions to:
 - Update speaker profiles with new embeddings
 - Calculate confidence scores for speaker profiles
 
-Uses 256-dimensional embeddings from WhisperX diarization.
+Uses 512-dimensional embeddings from x-vector speaker model.
 """
 
 import json
@@ -28,10 +28,10 @@ def serialize_embedding(embedding_array):
     Convert numpy array or list to binary for database storage.
 
     Args:
-        embedding_array: numpy array or list of floats (256 dimensions)
+        embedding_array: numpy array or list of floats (512 dimensions)
 
     Returns:
-        bytes: Binary representation (1,024 bytes for 256 × float32)
+        bytes: Binary representation (2,048 bytes for 512 × float32)
     """
     return np.array(embedding_array, dtype=np.float32).tobytes()
 
@@ -41,17 +41,17 @@ def deserialize_embedding(binary_data):
     Convert binary data back to numpy array.
 
     Args:
-        binary_data: bytes from database (1,024 bytes)
+        binary_data: bytes from database (2,048 bytes)
 
     Returns:
-        numpy.ndarray: 256-dimensional float32 array
+        numpy.ndarray: 512-dimensional float32 array
     """
     return np.frombuffer(binary_data, dtype=np.float32)
 
 
 def calculate_similarity(embedding1, embedding2):
     """
-    Compute cosine similarity between two 256-dimensional voice embeddings.
+    Compute cosine similarity between two 512-dimensional voice embeddings.
 
     Args:
         embedding1: numpy array, list, or binary data
@@ -74,7 +74,7 @@ def find_matching_speakers(target_embedding, user_id, threshold=0.70):
     Find speakers matching a target voice embedding for a specific user.
 
     Args:
-        target_embedding: The voice embedding to match against (256-dim array/list)
+        target_embedding: The voice embedding to match against (512-dim array/list)
         user_id: User ID to search within
         threshold: Minimum similarity score (0-1, default 0.70 = 70%)
 
@@ -123,7 +123,7 @@ def update_speaker_embedding(speaker, new_embedding, recording_id):
 
     Args:
         speaker: Speaker model instance
-        new_embedding: New voice embedding (256-dim array/list)
+        new_embedding: New voice embedding (512-dim array/list)
         recording_id: ID of the recording this embedding came from
 
     Returns:
@@ -302,7 +302,7 @@ def apply_auto_speaker_labels(recording, user):
     embeddings = recording.speaker_embeddings
 
     for speaker_label, embedding_data in embeddings.items():
-        # embedding_data should be a list of floats (256 dimensions)
+        # embedding_data should be a list of floats (512 dimensions)
         if not embedding_data or not isinstance(embedding_data, list):
             continue
 
